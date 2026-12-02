@@ -1632,6 +1632,9 @@ func TestRegisterAppFontFileTwiceAddsItOnce(t *testing.T) {
 	}
 	if got := Shared().Generation(); got != shared {
 		t.Errorf("Shared registered the file again: generation %d, want %d", got, shared)
+	} // Empty data is no font, even beside a file registered without its data.
+	if err := RegisterAppFont(nil, family); err == nil {
+		t.Error("registering no data succeeded")
 	}
 }
 

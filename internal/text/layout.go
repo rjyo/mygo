@@ -672,7 +672,8 @@ func hasAppFont(data []byte, family string) bool {
 	appFonts.mu.Lock()
 	defer appFonts.mu.Unlock()
 	return slices.ContainsFunc(appFonts.fonts, func(f appFontData) bool {
-		return f.family == family && bytes.Equal(f.data, data)
+		// A file macOS registered holds no data, which is not empty data.
+		return f.family == family && f.path == "" && bytes.Equal(f.data, data)
 	})
 }
 
