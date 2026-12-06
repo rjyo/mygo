@@ -1007,6 +1007,24 @@ func (t *Tray) PopUpMenu() {
 	t.do(func(n platform.Tray) { n.PopUpMenu(snap) })
 }
 
+// Shown reports whether the desktop took the icon. On Windows the
+// notification area may refuse it (explorer not running yet, as at sign-in,
+// or a process below medium integrity): the icon then exists only in the
+// app, and Shown asks the notification area once more before it says false.
+// An icon in the overflow is shown. Elsewhere it is true while the icon is
+// not destroyed: Linux can't tell whether a panel shows it.
+func (t *Tray) Shown() bool {
+	return onMainValue(func() bool {
+		if t.native == nil {
+			return false
+		}
+		if s, ok := t.native.(interface{ Shown() bool }); ok {
+			return s.Shown()
+		}
+		return true
+	})
+}
+
 // Bounds returns the position of the icon on screen. macOS shows a menu bar
 // item on each display: Bounds is the one the user last clicked, so a window
 // placed against it, as a flyout, goes on the display the user clicked.

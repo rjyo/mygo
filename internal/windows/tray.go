@@ -357,6 +357,15 @@ func overlaps(a, b rect) bool {
 	return a.Left < b.Right && b.Left < a.Right && a.Top < b.Bottom && b.Top < a.Bottom
 }
 
+// Shown reports whether the notification area has the icon, adding it if
+// it hasn't yet (refused before, or not added yet).
+func (t *tray) Shown() bool {
+	if !t.added && !t.temporary {
+		t.add()
+	}
+	return t.added
+}
+
 func (t *tray) Bounds() platform.Rect {
 	r, ok := t.rect()
 	if !ok {
