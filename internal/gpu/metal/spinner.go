@@ -94,12 +94,14 @@ type spinnerLook struct {
 	hidden        bool
 }
 
-// spinnerAt is a spinner of a scene: its op, its box within the clip
-// around it, in pixels, and the parts of that the ops after it leave.
+// spinnerAt is a spinner of a scene, or of a canvas it draws: its op, how
+// opaque it shows and how many times its size, its box and the clip around
+// it, in the scene's pixels, and the parts of that the ops after it leave.
 type spinnerAt struct {
-	op        int
-	box, clip scene.Rect
-	shown     []scene.Rect
+	op             scene.Op
+	opacity, scale float32
+	box, clip      scene.Rect
+	shown          []scene.Rect
 }
 
 // AnimatesSpinners reports whether the renderer has Core Animation turn
@@ -110,46 +112,84 @@ func (r *Renderer) AnimatesSpinners() bool { return r.layer != 0 && loadSpinners
 // each with the parts of its box the ops painted after it leave: the
 // layers show over the frame, which must hide what it paints over them.
 // Shadows hide nothing, as a pane's spreads far around it, and the
-// corners of rounded rectangles count as theirs.
+// corners of rounded rectangles count as theirs. Those in a canvas s
+// draws, as the layer of an element faded as a group, show where it is
+// drawn, faded with it; none show in one drawn blurred, tinted or flipped.
 func (r *Renderer) findSpinners(s *scene.Scene) []spinnerAt {
-	out := r.spinAt[:0]
-	clip := scene.Rect{W: float32(s.Width), H: float32(s.Height)}
-	stack := r.spinClips[:0]
+	r.spinAt, r.spinClips = r.spinAt[:0], r.spinClips[:0]
+	r.findSpinnersIn(s, scene.Affine{}, scene.Rect{W: float32(s.Width), H: float32(s.Height)}, 1, nil)
+	return r.spinAt
+}
+
+// spinCanvas is a canvas findSpinners looks into, and the one it is in.
+type spinCanvas struct {
+	scene *scene.Scene
+	in    *spinCanvas
+}
+
+// holds reports whether s is c's or that of one it is in: a canvas may draw
+// itself.
+func (c *spinCanvas) holds(s *scene.Scene) bool {
+	for ; c != nil; c = c.in {
+		if c.scene == s {
+			return true
+		}
+	}
+	return false
+}
+
+// findSpinnersIn adds the spinners of s, which m maps to the frame, within
+// clip, faded by opacity, to r.spinAt; in is the canvas s is, unless nil.
+func (r *Renderer) findSpinnersIn(s *scene.Scene, m scene.Affine, clip scene.Rect, opacity float32, in *spinCanvas) {
+	// The spinners and the clips from here on are s's own: what a canvas
+	// paints hides none of those before it, as drawing it did.
+	first, clips := len(r.spinAt), len(r.spinClips)
+	// bounds is where t, an op's transform, and m map rc.
+	bounds := func(t *scene.Affine, rc scene.Rect) scene.Rect {
+		if !m.Set {
+			return t.Bounds(rc) // most often, in the frame's own scene
+		}
+		return m.Mul(*t).Bounds(rc)
+	}
 	cover := func(rc scene.Rect) {
 		rc = rc.Intersect(clip)
 		if rc.Empty() {
 			return
 		}
-		for k := range out {
-			out[k].shown = subtract(out[k].shown, rc)
+		for k := first; k < len(r.spinAt); k++ {
+			r.spinAt[k].shown = subtract(r.spinAt[k].shown, rc)
 		}
 	}
 	for i := range s.Ops {
 		op := &s.Ops[i]
+		covers := len(r.spinAt) > first
 		switch op.Kind {
 		case scene.OpPushClip:
-			stack = append(stack, clip)
-			clip = clip.Intersect(op.Transform.Bounds(op.Rect))
+			r.spinClips = append(r.spinClips, clip)
+			clip = clip.Intersect(bounds(&op.Transform, op.Rect))
 		case scene.OpPopClip:
-			if len(stack) > 0 {
-				clip, stack = stack[len(stack)-1], stack[:len(stack)-1]
+			if n := len(r.spinClips); n > clips {
+				clip, r.spinClips = r.spinClips[n-1], r.spinClips[:n-1]
 			}
 		case scene.OpSpinner, scene.OpPulse:
-			box := op.Transform.Bounds(op.Rect)
-			at := spinnerAt{op: i, box: box, clip: clip}
-			if k := len(out); k < cap(out) {
-				at.shown = out[:k+1][k].shown[:0]
+			box := bounds(&op.Transform, op.Rect)
+			at := spinnerAt{op: *op, opacity: opacity * opacityOf(op), scale: 1, box: box, clip: clip}
+			if op.Rect.W > 0 {
+				at.scale = box.W / op.Rect.W
+			}
+			if k := len(r.spinAt); k < cap(r.spinAt) {
+				at.shown = r.spinAt[:k+1][k].shown[:0]
 			}
 			if v := box.Intersect(clip); !v.Empty() {
 				at.shown = append(at.shown, v)
 			}
-			out = append(out, at)
+			r.spinAt = append(r.spinAt, at)
 		case scene.OpFill:
-			if len(out) == 0 {
+			if !covers {
 				continue
 			}
 			if op.Color.A > 0 || op.Paint != scene.PaintSolid {
-				cover(op.Transform.Bounds(op.Rect))
+				cover(bounds(&op.Transform, op.Rect))
 			} else if scene.HasBorder(op.Border) && op.BorderColor.A > 0 {
 				// Only the border: its sides.
 				rc, b := op.Rect, op.Border
@@ -160,26 +200,47 @@ func (r *Renderer) findSpinners(s *scene.Scene) []spinnerAt {
 					{X: rc.X, Y: rc.Y, W: b[3], H: rc.H},
 				} {
 					if !side.Empty() {
-						cover(op.Transform.Bounds(side))
+						cover(bounds(&op.Transform, side))
 					}
 				}
 			}
-		case scene.OpImage, scene.OpEffect, scene.OpHole:
-			if len(out) > 0 {
-				cover(op.Transform.Bounds(op.Rect))
+		case scene.OpImage:
+			canvas := op.Image != nil && op.Image.Scene != nil && op.Blur == 0 && op.Color == (scene.Color{}) &&
+				op.Src.W > 0 && op.Src.H > 0 && !in.holds(op.Image.Scene)
+			if !covers && !canvas {
+				continue
+			}
+			box := bounds(&op.Transform, op.Rect)
+			cover(box)
+			if part := clip.Intersect(box); canvas && !part.Empty() {
+				// From the canvas's pixels to where Src of them is drawn.
+				x, y := op.Rect.W/op.Src.W, op.Rect.H/op.Src.H
+				t := m.Mul(op.Transform).Mul(scene.Matrix(x, 0, 0, y, op.Rect.X-x*op.Src.X, op.Rect.Y-y*op.Src.Y))
+				r.findSpinnersIn(op.Image.Scene, t, part, opacity*opacityOf(op), &spinCanvas{op.Image.Scene, in})
+			}
+		case scene.OpEffect, scene.OpHole:
+			if covers {
+				cover(bounds(&op.Transform, op.Rect))
 			}
 		case scene.OpGlyphs:
-			if len(out) == 0 {
+			if !covers {
 				continue
 			}
 			for _, g := range s.Glyphs[op.Start:op.End] {
-				cover(op.Transform.Mul(g.Transform).Bounds(scene.Rect{X: g.X, Y: g.Y, W: g.W, H: g.H}))
+				t := op.Transform.Mul(g.Transform)
+				cover(bounds(&t, scene.Rect{X: g.X, Y: g.Y, W: g.W, H: g.H}))
 			}
 		}
 	}
-	r.spinClips = stack[:0]
-	r.spinAt = out
-	return out
+	r.spinClips = r.spinClips[:clips]
+}
+
+// opacityOf is what op multiplies its colors by: 0 means 1.
+func opacityOf(op *scene.Op) float32 {
+	if op.Opacity == 0 {
+		return 1
+	}
+	return op.Opacity
 }
 
 // subtract returns the parts of rects outside o, in place.
@@ -235,17 +296,13 @@ func (r *Renderer) placeSpinners(s *scene.Scene, scale float64) bool {
 	spinners := r.findSpinners(s)
 	for n := range spinners {
 		at := &spinners[n]
-		op := &s.Ops[at.op]
-		opacity := op.Opacity
-		if opacity == 0 {
-			opacity = 1
-		}
-		look := spinnerLook{kind: op.Kind, clip: pts(at.clip), box: pts(at.box), color: op.Color, opacity: opacity,
+		op := &at.op
+		look := spinnerLook{kind: op.Kind, clip: pts(at.clip), box: pts(at.box), color: op.Color, opacity: at.opacity,
 			hidden: len(at.shown) == 0}
 		if op.Kind == scene.OpSpinner {
-			look.width = op.Border[0] * inv
+			look.width = op.Border[0] * at.scale * inv
 		} else {
-			look.radius = min(op.Radii[0]*inv, look.box.W/2, look.box.H/2)
+			look.radius = min(op.Radii[0]*at.scale*inv, look.box.W/2, look.box.H/2)
 		}
 		r.spinShown = r.spinShown[:0]
 		for _, v := range at.shown {
